@@ -276,9 +276,10 @@
     position: absolute;
     right:0;
     top:0;
-    height: 100%;
+    height: auto;
     z-index: 100;
     border: 0px;
+    pointer-events: none;
 }
 
 .topright-card-content {

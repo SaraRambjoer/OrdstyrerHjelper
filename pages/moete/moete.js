@@ -45,6 +45,7 @@ let state = {
         maksKommentarMin: 2,
     },
     gjeldendeTaleSekunder: 0,
+    taleStartTimestamp: null,      // Tidspunkt (ms) for (re)start av nåværende taleøkt
     varselSpilt: false,
     tidUteSpilt: false,
     // Eksplisitt kø-tracking (brukt av scoring.js som tiebreak)
@@ -168,7 +169,68 @@ function tegnKommentar(deltakerId) {
 
 // ---------- SPEAKING ----------
 
+// Delta-basert tikke-funksjon. Krediterer alle hele sekunder som faktisk
+// har gått siden taleStartTimestamp, uavhengig av hvor mange ganger
+// setInterval faktisk har fyrt (nettlesere struper bakgrunns-tabs).
+// Trygt å kalle når som helst – også fra visibilitychange eller beforeunload.
+function tickTale() {
+    if (!state.aktivDeltakerId) return;
+    const delt = state.deltakere.find(x => x.id === state.aktivDeltakerId);
+    if (!delt) return;
+
+    const nå = Date.now();
+    const elapsed = Math.floor((nå - state.taleStartTimestamp) / 1000);
+    const delta = elapsed - state.gjeldendeTaleSekunder;
+    if (delta <= 0) return; // mindre enn ett helt sekund har gått
+    state.gjeldendeTaleSekunder = elapsed;
+
+    delt.taleTid += delta;
+    if (state.nåværendeTaleType === 'innlegg')   delt.innleggTaleTid   += delta;
+    if (state.nåværendeTaleType === 'kommentar') delt.kommentarTaleTid += delta;
+
+    const innlegg = state.innleggListe.find(i => i.id === state.aktivInnleggId);
+    if (innlegg) {
+        if (state.nåværendeTaleType === 'innlegg') {
+            innlegg.innleggTaleTid += delta;
+        } else if (state.nåværendeTaleType === 'kommentar') {
+            const kom = innlegg.kommentarData.find(k => k.id === delt.id);
+            if (kom) kom.taleTid += delta;
+        }
+    }
+
+    const tidEl = document.getElementById(`tid-${delt.id}`);
+    if (tidEl) tidEl.textContent = formaterTid(delt.taleTid);
+
+    const maks = hentMaksTaleSekunder(state, state.nåværendeTaleType);
+    if (maks === null) return;
+
+    const gjenstaar = maks - state.gjeldendeTaleSekunder;
+    const nedtellingEl = document.getElementById(`nedtelling-${delt.id}`);
+
+    if (nedtellingEl) {
+        nedtellingEl.textContent = formaterTid(gjenstaar);
+    }
+
+    if (!state.varselSpilt && gjenstaar <= maks / 5 && gjenstaar > 0) {
+        state.varselSpilt = true;
+        spillLyd(lydVarsel);
+        if (nedtellingEl) nedtellingEl.classList.add('advarsel');
+    }
+
+    if (!state.tidUteSpilt && gjenstaar <= 0) {
+        state.tidUteSpilt = true;
+        spillLyd(lydTidUte);
+        if (nedtellingEl) {
+            nedtellingEl.classList.remove('advarsel');
+            nedtellingEl.classList.add('tid-ute');
+        }
+    }
+}
+
 function avsluttAktivTale() {
+    // Før vi nuller ut state: krediter evt. hele sekunder siden forrige tick.
+    tickTale();
+
     if (state.timerInterval) { clearInterval(state.timerInterval); state.timerInterval = null; }
 
     if (state.aktivDeltakerId && state.nåværendeTaleType === 'kommentar') {
@@ -185,6 +247,7 @@ function avsluttAktivTale() {
     state.aktivDeltakerId = null;
     state.nåværendeTaleType = null;
     state.gjeldendeTaleSekunder = 0;
+    state.taleStartTimestamp = null;
     state.varselSpilt = false;
     state.tidUteSpilt = false;
 }
@@ -244,6 +307,7 @@ function startTale(deltakerId, foretrukketType = null) {
     state.aktivDeltakerId = deltakerId;
 
     state.gjeldendeTaleSekunder = 0;
+    state.taleStartTimestamp = Date.now();   // start (re)anker for delta-beregning
     state.varselSpilt = false;
     state.tidUteSpilt = false;
 
@@ -258,54 +322,7 @@ function startTale(deltakerId, foretrukketType = null) {
     lagreInnlegg(state);
     renderAlt();
 
-    state.timerInterval = setInterval(() => {
-        if (!state.aktivDeltakerId) return;
-        const delt = state.deltakere.find(x => x.id === state.aktivDeltakerId);
-        if (!delt) return;
-
-        delt.taleTid += 1;
-        if (state.nåværendeTaleType === 'innlegg') delt.innleggTaleTid += 1;
-        if (state.nåværendeTaleType === 'kommentar') delt.kommentarTaleTid += 1;
-        state.gjeldendeTaleSekunder += 1;
-
-        const innlegg = state.innleggListe.find(i => i.id === state.aktivInnleggId);
-        if (innlegg) {
-            if (state.nåværendeTaleType === 'innlegg') {
-                innlegg.innleggTaleTid += 1;
-            } else if (state.nåværendeTaleType === 'kommentar') {
-                const kom = innlegg.kommentarData.find(k => k.id === delt.id);
-                if (kom) kom.taleTid += 1;
-            }
-        }
-
-        const tidEl = document.getElementById(`tid-${delt.id}`);
-        if (tidEl) tidEl.textContent = formaterTid(delt.taleTid);
-
-        const maks = hentMaksTaleSekunder(state, state.nåværendeTaleType);
-        if (maks === null) return;
-
-        const gjenstaar = maks - state.gjeldendeTaleSekunder;
-        const nedtellingEl = document.getElementById(`nedtelling-${delt.id}`);
-
-        if (nedtellingEl) {
-            nedtellingEl.textContent = formaterTid(gjenstaar);
-        }
-
-        if (!state.varselSpilt && gjenstaar <= maks / 5 && gjenstaar > 0) {
-            state.varselSpilt = true;
-            spillLyd(lydVarsel);
-            if (nedtellingEl) nedtellingEl.classList.add('advarsel');
-        }
-
-        if (!state.tidUteSpilt && gjenstaar <= 0) {
-            state.tidUteSpilt = true;
-            spillLyd(lydTidUte);
-            if (nedtellingEl) {
-                nedtellingEl.classList.remove('advarsel');
-                nedtellingEl.classList.add('tid-ute');
-            }
-        }
-    }, 1000);
+    state.timerInterval = setInterval(tickTale, 1000);
 }
 
 function stoppTale() {
@@ -320,6 +337,14 @@ function stoppTale() {
     lagreInnlegg(state);
     renderAlt();
 }
+
+// Når fanen blir synlig igjen: fang opp evt. tapte sekunder umiddelbart,
+// slik at UI og tellere ikke er inntil ett minutt bak etter bakgrunnsstruping.
+document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && state.aktivDeltakerId) {
+        tickTale();
+    }
+});
 
 // ---------- RENDER: DELTAKER-KORT ----------
 
@@ -600,6 +625,8 @@ bbAlgoritme.textContent = state.innstillinger.algoritme === 'smart' ? 'smart' : 
 renderAlt();
 
 window.addEventListener('beforeunload', () => {
+    // Fang opp siste hele sekund(er) før vi forlater siden.
+    tickTale();
     localStorage.setItem('deltakere', JSON.stringify(state.deltakere));
     lagreInnlegg(state);
 });
